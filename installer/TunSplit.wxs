@@ -1,0 +1,198 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  TunSplit installer (WiX 3.14, x64, per-machine). Same UpgradeCode as the
+  earlier "MultiVPN Manager" packages, so it upgrades them in place.
+  Built by scripts/build.ps1. Everything needed at runtime is in this package:
+  - TunSplit.exe (the app) and TunSplitService.exe (the background
+    service, LocalSystem, automatic start); both import only Windows DLLs.
+  - openconnect\: a private copy of the OpenConnect 9.21 engine with its
+    DLLs and wintun.dll, used only by the TunSplit service.
+  - openvpn\: a private copy of the OpenVPN 2.6.23 engine, tapctl and the
+    ovpn-dco driver package (installed by the service on first use).
+  - licenses\: license texts for everything bundled.
+  Nothing here touches other VPN software or existing OpenConnect installs.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi" xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+  <Product Id="*" Name="TunSplit" Language="1033" Version="$(var.Version)"
+           Manufacturer="TunSplit"
+           UpgradeCode="3065e201-fdaa-4040-8569-db1a3b4f6062">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64"
+             Description="TunSplit $(var.Version)" Comments="Split-tunnel VPN manager" />
+    <!-- Same-version upgrades too: a rebuild with -NoBump must still replace the installed copy, never sit beside it. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of TunSplit is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="AppIcon" SourceFile="$(var.AssetsDir)\app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="ARPHELPLINK" Value="https://www.infradead.org/openconnect/" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+
+    <!-- The app is a 64-bit Windows 10/11 program. -->
+    <Condition Message="TunSplit needs 64-bit Windows 10 or later.">
+      <![CDATA[Installed OR (VersionNT64 >= 603)]]>
+    </Condition>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="TunSplit">
+          <Directory Id="DocsFolder" Name="docs" />
+          <Directory Id="EngineFolder" Name="openconnect" />
+          <Directory Id="OvpnFolder" Name="openvpn">
+            <Directory Id="OvpnDriverFolder" Name="driver">
+              <Directory Id="OvpnDriver10" Name="win10" />
+              <Directory Id="OvpnDriver11" Name="win11" />
+            </Directory>
+          </Directory>
+          <Directory Id="LicensesFolder" Name="licenses" />
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="MainExe" Guid="*" Win64="yes">
+        <File Id="MainExe" Source="$(var.BinDir)\TunSplit.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="ServiceExe" Guid="*" Win64="yes">
+        <File Id="ServiceExe" Source="$(var.BinDir)\TunSplitService.exe" KeyPath="yes" />
+        <ServiceInstall Id="ServiceInstall" Name="TunSplitService" DisplayName="TunSplit Service"
+                        Description="Connects the VPN profiles of TunSplit and routes each destination through the right tunnel."
+                        Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" Vital="yes">
+          <util:ServiceConfig FirstFailureActionType="restart" SecondFailureActionType="restart" ThirdFailureActionType="none"
+                              RestartServiceDelayInSeconds="5" ResetPeriodInDays="1" />
+        </ServiceInstall>
+        <!-- Stopping the service removes every route, DNS rule and filter it added. -->
+        <ServiceControl Id="ServiceControl" Name="TunSplitService" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+        <!-- The service had this name before the TunSplit rename; make sure it is gone after an upgrade. -->
+        <ServiceControl Id="OldServiceControl" Name="MultiVpnService" Stop="install" Remove="install" Wait="yes" />
+        <!-- Written by the service at start-up. -->
+        <RemoveFile Id="HookScript" Name="multivpn-hook.js" On="uninstall" />
+      </Component>
+      <Component Id="License" Guid="*" Win64="yes">
+        <File Id="LicenseTxt" Name="LICENSE.txt" Source="$(var.RootDir)\LICENSE" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="DocsFolder">
+      <!-- One unversioned file per component, so WiX can generate stable GUIDs. -->
+      <Component Id="DocReadme" Guid="*" Win64="yes"><File Id="Readme" Source="$(var.RootDir)\README.md" KeyPath="yes" /></Component>
+      <Component Id="DocLimits" Guid="*" Win64="yes"><File Id="Limits" Source="$(var.RootDir)\KNOWN_LIMITATIONS.md" KeyPath="yes" /></Component>
+      <Component Id="DocThirdParty" Guid="*" Win64="yes"><File Id="ThirdParty" Source="$(var.RootDir)\THIRD_PARTY_LICENSES.md" KeyPath="yes" /></Component>
+      <Component Id="DocInstall" Guid="*" Win64="yes"><File Id="Install" Source="$(var.RootDir)\INSTALLATION.md" KeyPath="yes" /></Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="EngineFolder">
+      <Component Id="E_openconnect_exe" Guid="*" Win64="yes"><File Id="E_openconnect_exe" Source="$(var.EngineDir)\openconnect.exe" KeyPath="yes" /></Component>
+      <Component Id="E_libopenconnect_5_dll" Guid="*" Win64="yes"><File Id="E_libopenconnect_5_dll" Source="$(var.EngineDir)\libopenconnect-5.dll" KeyPath="yes" /></Component>
+      <Component Id="E_libgnutls_30_dll" Guid="*" Win64="yes"><File Id="E_libgnutls_30_dll" Source="$(var.EngineDir)\libgnutls-30.dll" KeyPath="yes" /></Component>
+      <Component Id="E_libnettle_8_dll" Guid="*" Win64="yes"><File Id="E_libnettle_8_dll" Source="$(var.EngineDir)\libnettle-8.dll" KeyPath="yes" /></Component>
+      <Component Id="E_libhogweed_6_dll" Guid="*" Win64="yes"><File Id="E_libhogweed_6_dll" Source="$(var.EngineDir)\libhogweed-6.dll" KeyPath="yes" /></Component>
+      <Component Id="E_libgmp_10_dll" Guid="*" Win64="yes"><File Id="E_libgmp_10_dll" Source="$(var.EngineDir)\libgmp-10.dll" KeyPath="yes" /></Component>
+      <Component Id="E_libtasn1_6_dll" Guid="*" Win64="yes"><File Id="E_libtasn1_6_dll" Source="$(var.EngineDir)\libtasn1-6.dll" KeyPath="yes" /></Component>
+      <Component Id="E_libstoken_1_dll" Guid="*" Win64="yes"><File Id="E_libstoken_1_dll" Source="$(var.EngineDir)\libstoken-1.dll" KeyPath="yes" /></Component>
+      <Component Id="E_libintl_8_dll" Guid="*" Win64="yes"><File Id="E_libintl_8_dll" Source="$(var.EngineDir)\libintl-8.dll" KeyPath="yes" /></Component>
+      <Component Id="E_iconv_dll" Guid="*" Win64="yes"><File Id="E_iconv_dll" Source="$(var.EngineDir)\iconv.dll" KeyPath="yes" /></Component>
+      <Component Id="E_libxml2_2_dll" Guid="*" Win64="yes"><File Id="E_libxml2_2_dll" Source="$(var.EngineDir)\libxml2-2.dll" KeyPath="yes" /></Component>
+      <Component Id="E_zlib1_dll" Guid="*" Win64="yes"><File Id="E_zlib1_dll" Source="$(var.EngineDir)\zlib1.dll" KeyPath="yes" /></Component>
+      <Component Id="E_liblz4_dll" Guid="*" Win64="yes"><File Id="E_liblz4_dll" Source="$(var.EngineDir)\liblz4.dll" KeyPath="yes" /></Component>
+      <Component Id="E_libwinpthread_1_dll" Guid="*" Win64="yes"><File Id="E_libwinpthread_1_dll" Source="$(var.EngineDir)\libwinpthread-1.dll" KeyPath="yes" /></Component>
+      <Component Id="E_libgcc_s_seh_1_dll" Guid="*" Win64="yes"><File Id="E_libgcc_s_seh_1_dll" Source="$(var.EngineDir)\libgcc_s_seh-1.dll" KeyPath="yes" /></Component>
+      <Component Id="E_wintun_dll" Guid="*" Win64="yes"><File Id="E_wintun_dll" Source="$(var.EngineDir)\wintun.dll" KeyPath="yes" /></Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="LicensesFolder">
+      <Component Id="L_ENGINE_NOTICE_md" Guid="*" Win64="yes"><File Id="L_ENGINE_NOTICE_md" Source="$(var.RootDir)\third_party\licenses\ENGINE-NOTICE.md" KeyPath="yes" /></Component>
+      <Component Id="L_LGPL_2_1_txt" Guid="*" Win64="yes"><File Id="L_LGPL_2_1_txt" Source="$(var.RootDir)\third_party\licenses\LGPL-2.1.txt" KeyPath="yes" /></Component>
+      <Component Id="L_LGPL_3_0_txt" Guid="*" Win64="yes"><File Id="L_LGPL_3_0_txt" Source="$(var.RootDir)\third_party\licenses\LGPL-3.0.txt" KeyPath="yes" /></Component>
+      <Component Id="L_Wintun_LICENSE_txt" Guid="*" Win64="yes"><File Id="L_Wintun_LICENSE_txt" Source="$(var.RootDir)\third_party\licenses\Wintun-LICENSE.txt" KeyPath="yes" /></Component>
+      <Component Id="L_libxml2_Copyright_txt" Guid="*" Win64="yes"><File Id="L_libxml2_Copyright_txt" Source="$(var.RootDir)\third_party\licenses\libxml2-Copyright.txt" KeyPath="yes" /></Component>
+      <Component Id="L_zlib_LICENSE_txt" Guid="*" Win64="yes"><File Id="L_zlib_LICENSE_txt" Source="$(var.RootDir)\third_party\licenses\zlib-LICENSE.txt" KeyPath="yes" /></Component>
+      <Component Id="L_lz4_LICENSE_txt" Guid="*" Win64="yes"><File Id="L_lz4_LICENSE_txt" Source="$(var.RootDir)\third_party\licenses\lz4-LICENSE.txt" KeyPath="yes" /></Component>
+      <Component Id="L_winpthreads_COPYING_txt" Guid="*" Win64="yes"><File Id="L_winpthreads_COPYING_txt" Source="$(var.RootDir)\third_party\licenses\winpthreads-COPYING.txt" KeyPath="yes" /></Component>
+      <Component Id="L_GCC_exception_3_1_txt" Guid="*" Win64="yes"><File Id="L_GCC_exception_3_1_txt" Source="$(var.RootDir)\third_party\licenses\GCC-exception-3.1.txt" KeyPath="yes" /></Component>
+    </DirectoryRef>
+
+    <!-- OpenVPN engine (scripts/build.ps1 stages and hash-checks these). -->
+    <ComponentGroup Id="OpenVpnEngine">
+      <Component Id="O_openvpn_exe" Directory="OvpnFolder" Guid="*" Win64="yes"><File Id="O_openvpn_exe" Source="$(var.OvpnDir)\openvpn.exe" KeyPath="yes" /></Component>
+      <Component Id="O_libssl" Directory="OvpnFolder" Guid="*" Win64="yes"><File Id="O_libssl" Source="$(var.OvpnDir)\libssl-3-x64.dll" KeyPath="yes" /></Component>
+      <Component Id="O_libcrypto" Directory="OvpnFolder" Guid="*" Win64="yes"><File Id="O_libcrypto" Source="$(var.OvpnDir)\libcrypto-3-x64.dll" KeyPath="yes" /></Component>
+      <Component Id="O_pkcs11" Directory="OvpnFolder" Guid="*" Win64="yes"><File Id="O_pkcs11" Source="$(var.OvpnDir)\libpkcs11-helper-1.dll" KeyPath="yes" /></Component>
+      <Component Id="O_vcruntime" Directory="OvpnFolder" Guid="*" Win64="yes"><File Id="O_vcruntime" Source="$(var.OvpnDir)\vcruntime140.dll" KeyPath="yes" /></Component>
+      <Component Id="O_tapctl" Directory="OvpnFolder" Guid="*" Win64="yes"><File Id="O_tapctl" Source="$(var.OvpnDir)\tapctl.exe" KeyPath="yes" /></Component>
+      <Component Id="O_d10_cat" Directory="OvpnDriver10" Guid="*" Win64="yes"><File Id="O_d10_cat" Source="$(var.OvpnDir)\driver\win10\ovpn-dco.cat" KeyPath="yes" /></Component>
+      <Component Id="O_d10_inf" Directory="OvpnDriver10" Guid="*" Win64="yes"><File Id="O_d10_inf" Source="$(var.OvpnDir)\driver\win10\ovpn-dco.inf" KeyPath="yes" /></Component>
+      <Component Id="O_d10_sys" Directory="OvpnDriver10" Guid="*" Win64="yes"><File Id="O_d10_sys" Source="$(var.OvpnDir)\driver\win10\ovpn-dco.sys" KeyPath="yes" /></Component>
+      <Component Id="O_d11_cat" Directory="OvpnDriver11" Guid="*" Win64="yes"><File Id="O_d11_cat" Source="$(var.OvpnDir)\driver\win11\ovpn-dco.cat" KeyPath="yes" /></Component>
+      <Component Id="O_d11_inf" Directory="OvpnDriver11" Guid="*" Win64="yes"><File Id="O_d11_inf" Source="$(var.OvpnDir)\driver\win11\ovpn-dco.inf" KeyPath="yes" /></Component>
+      <Component Id="O_d11_sys" Directory="OvpnDriver11" Guid="*" Win64="yes"><File Id="O_d11_sys" Source="$(var.OvpnDir)\driver\win11\ovpn-dco.sys" KeyPath="yes" /></Component>
+      <Component Id="L_OPENVPN_NOTICE_md" Directory="LicensesFolder" Guid="*" Win64="yes"><File Id="L_OPENVPN_NOTICE_md" Source="$(var.RootDir)\third_party\licenses\OPENVPN-NOTICE.md" KeyPath="yes" /></Component>
+      <Component Id="L_OpenVPN_license_txt" Directory="LicensesFolder" Guid="*" Win64="yes"><File Id="L_OpenVPN_license_txt" Source="$(var.RootDir)\third_party\licenses\OpenVPN-license.txt" KeyPath="yes" /></Component>
+    </ComponentGroup>
+
+    <DirectoryRef Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut" Guid="2731cff5-3b1d-4748-a616-a68d0e4877f2">
+        <Shortcut Id="AppShortcut" Name="TunSplit" Description="Run several VPNs at once; each site goes through the right one"
+                  Target="[INSTALLFOLDER]TunSplit.exe" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
+        <RegistryValue Root="HKCU" Key="Software\TunSplit" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="Main" Title="TunSplit" Level="1">
+      <ComponentRef Id="MainExe" />
+      <ComponentRef Id="ServiceExe" />
+      <ComponentRef Id="E_openconnect_exe" />
+      <ComponentRef Id="E_libopenconnect_5_dll" />
+      <ComponentRef Id="E_libgnutls_30_dll" />
+      <ComponentRef Id="E_libnettle_8_dll" />
+      <ComponentRef Id="E_libhogweed_6_dll" />
+      <ComponentRef Id="E_libgmp_10_dll" />
+      <ComponentRef Id="E_libtasn1_6_dll" />
+      <ComponentRef Id="E_libstoken_1_dll" />
+      <ComponentRef Id="E_libintl_8_dll" />
+      <ComponentRef Id="E_iconv_dll" />
+      <ComponentRef Id="E_libxml2_2_dll" />
+      <ComponentRef Id="E_zlib1_dll" />
+      <ComponentRef Id="E_liblz4_dll" />
+      <ComponentRef Id="E_libwinpthread_1_dll" />
+      <ComponentRef Id="E_libgcc_s_seh_1_dll" />
+      <ComponentRef Id="E_wintun_dll" />
+      <ComponentRef Id="L_ENGINE_NOTICE_md" />
+      <ComponentRef Id="L_LGPL_2_1_txt" />
+      <ComponentRef Id="L_LGPL_3_0_txt" />
+      <ComponentRef Id="L_Wintun_LICENSE_txt" />
+      <ComponentRef Id="L_libxml2_Copyright_txt" />
+      <ComponentRef Id="L_zlib_LICENSE_txt" />
+      <ComponentRef Id="L_lz4_LICENSE_txt" />
+      <ComponentRef Id="L_winpthreads_COPYING_txt" />
+      <ComponentRef Id="L_GCC_exception_3_1_txt" />
+      <ComponentRef Id="License" />
+      <ComponentRef Id="DocReadme" />
+      <ComponentRef Id="DocLimits" />
+      <ComponentRef Id="DocThirdParty" />
+      <ComponentRef Id="DocInstall" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentGroupRef Id="OpenVpnEngine" />
+    </Feature>
+
+    <!-- Close a running copy before files are replaced, and offer to launch at the end. -->
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Start TunSplit" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WixShellExecTarget" Value="[#MainExe]" />
+    <CustomAction Id="LaunchApp" BinaryKey="WixCA" DllEntry="WixShellExec" Impersonate="yes" />
+    <UI>
+      <UIRef Id="WixUI_InstallDir" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchApp">WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed</Publish>
+    </UI>
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.RootDir)\installer\license.rtf" />
+    <!-- TunSplit look: brand panel on the Welcome/Finish pages, banner on the others (rendered by `xtask icon`). -->
+    <WixVariable Id="WixUIDialogBmp" Value="$(var.AssetsDir)\installer-dialog.bmp" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(var.AssetsDir)\installer-banner.bmp" />
+    <util:CloseApplication Id="CloseApp"
+                           Target="TunSplit.exe" CloseMessage="yes" TerminateProcess="0" RebootPrompt="no" />
+    <!-- The app's name before the rename, so an upgrade can close it too. -->
+    <util:CloseApplication Id="CloseOldApp"
+                           Target="MultiVpnManager.exe" CloseMessage="yes" TerminateProcess="0" RebootPrompt="no" />
+  </Product>
+</Wix>

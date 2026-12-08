@@ -1,0 +1,66 @@
+# ---------------------------------------------------------------------------
+# TunSplit .gitignore
+#
+# Everything ignored here is either build output or third-party downloads,
+# and can be restored with:
+#
+#   .\scripts\restore.ps1     # third-party engines and tools (hash-checked)
+#   .\scripts\build.ps1       # target\ and dist\ (the app and the MSI)
+#
+# The rest is personal data that must never be committed.
+# ---------------------------------------------------------------------------
+
+# --- Build output (restore: .\scripts\build.ps1) ---------------------------
+/target/
+/dist/
+*.msi
+*.wixobj
+*.wixpdb
+*.pdb
+
+# --- Third-party downloads (restore: .\scripts\restore.ps1) ----------------
+/third_party/download/
+/third_party/oc-extract/
+/third_party/licenses/*.zip
+
+# --- Test output ------------------------------------------------------------
+/testbed/install-test-result.txt
+*.log
+
+# --- Secrets and personal data: NEVER commit --------------------------------
+# VPN profiles and the keys/certificates inside them
+*.ovpn
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*.der
+*.csr
+*.jks
+# Environment files and credential dumps
+.env
+.env.*
+*.secret
+*.secrets
+secrets/
+credentials*.json
+# App data copied out of %APPDATA% / %ProgramData%\MultiVPN Manager
+config.json
+settings.json
+service-config.json
+applied.json
+# Exported registry (e.g. OpenConnect-GUI profiles)
+*.reg
+
+# --- Editors and OS ---------------------------------------------------------
+.vscode/
+.idea/
+.vs/
+.claude/
+*.swp
+*~
+Thumbs.db
+desktop.ini
+.DS_Store

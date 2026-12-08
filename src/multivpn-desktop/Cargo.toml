@@ -1,0 +1,38 @@
+[package]
+name = "multivpn-desktop"
+description = "TunSplit desktop application"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "TunSplit"
+path = "src/main.rs"
+
+[dependencies]
+multivpn-core = { path = "../multivpn-core" }
+multivpn-contracts = { path = "../multivpn-contracts" }
+multivpn-security = { path = "../multivpn-security" }
+serde.workspace = true
+serde_json.workspace = true
+eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence"] }
+egui_extras = "0.31"
+image = { version = "0.25", default-features = false, features = ["png"] }
+tray-icon = "0.20"
+raw-window-handle = "0.6"
+rfd = "0.15"
+winreg = "0.52"
+base64 = "0.21"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.31", features = ["wgpu"] }

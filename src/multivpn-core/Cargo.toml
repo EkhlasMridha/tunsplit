@@ -1,0 +1,12 @@
+[package]
+name = "multivpn-core"
+description = "Domain models, rule matching, conflict detection and connection state for TunSplit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

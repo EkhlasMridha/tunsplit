@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "src/multivpn-service",
+    "src/multivpn-core",
+    "src/multivpn-contracts",
+    "src/multivpn-security",
+    "src/multivpn-desktop",
+    "tools/xtask",
+]
+
+[workspace.package]
+version = "0.1.12"
+edition = "2021"
+license = "GPL-3.0-or-later"
+rust-version = "1.85"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

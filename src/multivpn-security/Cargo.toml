@@ -1,0 +1,11 @@
+[package]
+name = "multivpn-security"
+description = "Secret handling and log redaction for TunSplit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+zeroize = "1"
