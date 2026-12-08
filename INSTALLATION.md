@@ -8,7 +8,7 @@
 
 ## Install
 
-1. Run `TunSplit-<version>-x64.msi`.
+1. Run `.\setup.ps1` in the repository (it creates and opens the installer), or run an already created `dist\TunSplit-<version>-x64.msi`.
 2. If SmartScreen warns that the publisher is unknown (the preview is not code-signed), choose **More info → Run anyway**.
 3. Accept the license, choose a folder (default `C:\Program Files\TunSplit`) and finish. Tick **Start TunSplit** to launch it.
 
@@ -51,13 +51,8 @@ Kept after uninstall (delete them by hand if you want):
 - **"The TunSplit background service is not running"**: open `services.msc` and start **TunSplit Service**. Its log is `%ProgramData%\MultiVPN Manager\logs\service.log`.
 - **Connect fails with a certificate error**: set the server certificate pin in the profile (Certificates tab). The error message shows the server's `pin-sha256:` value.
 
-## Building
+## Creating the installer
 
-See [README.md](README.md#2-build-from-source-for-developers). In short:
+The `.msi` is not part of the repository. Create it with `.\setup.ps1` (see [README.md](README.md#setup)); `.\setup.ps1 -BuildOnly` creates `dist\TunSplit-<version>-x64.msi` without opening it.
 
-```powershell
-.\scripts\restore.ps1   # downloads OpenConnect 9.21, OpenVPN 2.6.23, ovpn-dco 1.3.4 and WiX 3.14 (hash-checked)
-.\scripts\build.ps1     # tests, release build, MSI in dist\
-```
-
-`restore.ps1` fetches the OpenConnect 9.21 `MinGW64/GnuTLS` CI build from the OpenConnect project on GitLab and unpacks its installer with 7-Zip (without running it) into `third_party\oc-extract`. `build.ps1` runs `restore.ps1` itself and checks the SHA-256 of every engine file it packages.
+`scripts\restore.ps1` (run by `setup.ps1`) fetches the OpenConnect 9.21 `MinGW64/GnuTLS` CI build from the OpenConnect project on GitLab and unpacks its installer with 7-Zip (without running it) into `third_party\oc-extract`. `build.ps1` runs `restore.ps1` itself and checks the SHA-256 of every engine file it packages.
