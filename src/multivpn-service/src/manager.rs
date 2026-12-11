@@ -7,11 +7,11 @@
 //! Teardown undoes exactly what was recorded, in reverse.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader};
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
-use std::process::Child;
+use std::process::{Child, ChildStdin};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use multivpn_contracts::{AuthField, AuthPrompt, AuthPromptField, EngineStatus, ErrorCode, Request, Response, SessionStatus};
 use multivpn_core::conflict::{detect_static, Severity};
@@ -31,7 +31,7 @@ use crate::log::now_unix;
 use crate::net::{self, Luid};
 use crate::store::{self, Applied, PhysicalRoute};
 use crate::wfp::Wfp;
-use crate::{logf, nrpt, ovpn, session};
+use crate::{challenge, logf, nrpt, ovpn, session};
 
 struct Tunnel {
     luid: Luid,
@@ -58,6 +58,22 @@ struct Session {
     auth_failed: bool,
     /// The user (or service stop) asked for this session to end.
     stopping: bool,
+    /// Incremented on every connection attempt (see SessionStatus::attempt).
+    attempt: u64,
+    /// "Password + one-time code" profiles: OpenConnect's stdin, for
+    /// answering sign-in questions it asks after the password.
+    stdin: Option<ChildStdin>,
+    /// The question waiting for the user, if any.
+    auth_prompt: Option<AuthPrompt>,
+    /// Messages printed with the coming question (e.g. "Code sent to …").
+    prompt_message: Vec<String>,
+    /// When a question was last asked or answered (extends the timeout).
+    prompt_activity: Option<Instant>,
+    /// Which gateway is in use: 0 = `server`, n = `backup_servers[n-1]`.
+    server_index: usize,
+    /// The next start continues with `server_index` (retry or failover)
+    /// instead of beginning at the main gateway.
+    keep_gateway: bool,
 }
 
 impl Session {
@@ -74,6 +90,13 @@ impl Session {
             last_error: None,
             auth_failed: false,
             stopping: false,
+            attempt: 0,
+            stdin: None,
+            auth_prompt: None,
+            prompt_message: Vec::new(),
+            prompt_activity: None,
+            server_index: 0,
+            keep_gateway: false,
         }
     }
 
@@ -129,7 +152,11 @@ fn err(code: ErrorCode, msg: impl Into<String>) -> Response {
 /// Lines from OpenConnect that mean "do not retry with the same credentials".
 fn is_auth_failure(line: &str) -> bool {
     let l = line.to_ascii_lowercase();
-    l.contains("login failed") || l.contains("authentication failed") || l.contains("invalid username or password")
+    l.contains("login failed")
+        || l.contains("authentication failed")
+        || l.contains("invalid username or password")
+        // FortiGate (OpenConnect asks again, or stops without a terminal).
+        || l.contains("invalid credentials")
 }
 
 /// The pin OpenConnect suggests ("--servercert pin-sha256:…") when it does
@@ -245,6 +272,13 @@ impl Manager {
                 if g.pending_forms.get(&profile_id) == Some(&form_id) {
                     g.pending_forms.remove(&profile_id);
                 }
+                let asked = g.sessions.get(&profile_id).is_some_and(|s| s.auth_prompt.as_ref().is_some_and(|p| p.form_id == form_id));
+                drop(g);
+                if asked {
+                    // The user will not answer the server's question: stop.
+                    logf!(&profile_id, "sign-in cancelled");
+                    self.disconnect(&profile_id);
+                }
                 Response::Ok
             }
             Request::Disconnect { profile_id } => {
@@ -326,8 +360,8 @@ impl Manager {
             return Response::Ok;
         }
         match p.auth_method {
-            AuthMethod::PasswordOtp => {
-                return err(ErrorCode::BadRequest, "sign-in with a one-time code is not supported yet; use \"Username and password\" or a client certificate")
+            AuthMethod::PasswordOtp if p.protocol.is_openvpn() => {
+                return err(ErrorCode::BadRequest, "one-time codes are not supported for OpenVPN profiles yet")
             }
             AuthMethod::ExternalBrowser => return err(ErrorCode::BadRequest, "browser (SAML) sign-in is not supported yet"),
             _ => {}
@@ -341,13 +375,16 @@ impl Manager {
         g.pending_forms.insert(id.to_string(), form_id);
         let mut fields = Vec::new();
         if p.username.as_deref().unwrap_or("").is_empty() {
-            fields.push(AuthPromptField { name: "username".into(), label: "Username".into(), secret: false, choices: vec![] });
+            fields.push(AuthPromptField { name: "username".into(), label: "Username".into(), secret: false, choices: vec![], optional: false, hint: None });
         }
-        fields.push(AuthPromptField { name: "password".into(), label: "Password".into(), secret: true, choices: vec![] });
+        fields.push(AuthPromptField { name: "password".into(), label: "Password".into(), secret: true, choices: vec![], optional: false, hint: None });
         Response::AuthPrompt(AuthPrompt { profile_id: id.into(), form_id, banner: None, fields })
     }
 
     fn submit_auth(self: &Arc<Self>, id: &str, form_id: u64, fields: Vec<AuthField>) -> Response {
+        if let Some(r) = self.answer_question(id, form_id, &fields) {
+            return r;
+        }
         let user = {
             let mut g = self.lock();
             if g.pending_forms.get(id) != Some(&form_id) {
@@ -371,6 +408,54 @@ impl Manager {
         }
         crate::log::register_secret(pw.expose());
         self.start(id, user, Some(pw))
+    }
+
+    /// Answer a question OpenConnect asked during the connection. None if
+    /// `form_id` is not such a question (then it is the initial sign-in).
+    fn answer_question(&self, id: &str, form_id: u64, fields: &[AuthField]) -> Option<Response> {
+        let mut g = self.lock();
+        let s = g.sessions.get_mut(id)?;
+        if s.auth_prompt.as_ref().is_none_or(|p| p.form_id != form_id) {
+            return None;
+        }
+        let Some(value) = fields.first().map(|f| f.value.clone()) else {
+            return Some(err(ErrorCode::BadRequest, "no answer given"));
+        };
+        let Some(stdin) = s.stdin.as_mut() else {
+            return Some(err(ErrorCode::Conflict, "this connection can no longer take an answer; connect again"));
+        };
+        if !value.is_empty() {
+            crate::log::register_secret(value.expose());
+        }
+        let written = stdin.write_all(value.expose().as_bytes()).and_then(|_| stdin.write_all(b"\n")).and_then(|_| stdin.flush());
+        s.auth_prompt = None;
+        s.prompt_activity = Some(Instant::now());
+        drop(g);
+        Some(match written {
+            Ok(()) => {
+                logf!(id, "{}", if value.is_empty() { "answered the sign-in question (empty: push request)" } else { "answered the sign-in question" });
+                Response::Ok
+            }
+            Err(e) => err(ErrorCode::Internal, format!("could not pass the answer to OpenConnect: {e}")),
+        })
+    }
+
+    /// OpenConnect asked a sign-in question and waits for stdin.
+    fn on_question(&self, id: &str, token: &str, text: &str) {
+        let mut g = self.lock();
+        let protocol = g.cfg.profile(id).map(|p| p.protocol).unwrap_or_default();
+        if !g.sessions.get(id).is_some_and(|s| s.token == token && s.stdin.is_some()) {
+            return;
+        }
+        let form_id = g.next_form;
+        g.next_form += 1;
+        let s = g.sessions.get_mut(id).expect("checked above");
+        let field = challenge::field_for(text, protocol);
+        let banner = (!s.prompt_message.is_empty()).then(|| s.prompt_message.join("\n"));
+        s.prompt_message.clear();
+        logf!(id, "the server asks for: {}", field.label);
+        s.auth_prompt = Some(AuthPrompt { profile_id: id.into(), form_id, banner, fields: vec![field] });
+        s.prompt_activity = Some(Instant::now());
     }
 
     // ------------------------------------------------------- lifecycle ---
@@ -415,7 +500,24 @@ impl Manager {
         if s.pid.is_some() {
             return Response::Ok;
         }
-        if !matches!(s.state.state(), ConnectionState::Disconnected | ConnectionState::Failed | ConnectionState::Reconnecting) {
+        // A new connect starts at the main gateway; a retry or failover
+        // uses the gateway on_exit picked.
+        let failover = s.keep_gateway && s.state.state() == ConnectionState::Authenticating;
+        if !s.keep_gateway || s.server_index >= p.gateways().count() {
+            s.server_index = 0;
+        }
+        s.keep_gateway = false;
+        let mut p = p;
+        if s.server_index > 0 {
+            p.server = p.backup_servers[s.server_index - 1].clone();
+        }
+        // "Password + one-time code": keep stdin open for later questions.
+        let relay = !p.protocol.is_openvpn() && p.auth_method == AuthMethod::PasswordOtp;
+        s.stdin = None;
+        s.auth_prompt = None;
+        s.prompt_message.clear();
+        s.prompt_activity = None;
+        if !failover && !matches!(s.state.state(), ConnectionState::Disconnected | ConnectionState::Failed | ConnectionState::Reconnecting) {
             s.set(ConnectionState::Disconnected);
         }
         s.token = token.clone();
@@ -425,13 +527,14 @@ impl Manager {
         s.last_error = None;
         s.user = user.clone();
         s.password = password.clone();
+        s.attempt += 1;
         s.set(ConnectionState::Authenticating);
         let child = if p.protocol.is_openvpn() {
             logf!(id, "connecting to {} with OpenVPN as {}", ovpn::describe_server(&p), user.as_deref().unwrap_or("(certificate)"));
             ovpn::spawn(&p, user.as_deref(), password.as_ref(), &token)
         } else {
             logf!(id, "connecting to {} as {}", session::server_url(&p), user.as_deref().unwrap_or("(certificate)"));
-            session::spawn(&p, user.as_deref(), password.as_ref(), &token, &self.script)
+            session::spawn(&p, user.as_deref(), password.as_ref(), &token, &self.script, relay)
         };
         let mut child: Child = match child {
             Ok(c) => c,
@@ -448,7 +551,11 @@ impl Manager {
             }
         };
         let pid = child.id();
-        g.sessions.get_mut(id).unwrap().pid = Some(pid);
+        let s = g.sessions.get_mut(id).unwrap();
+        s.pid = Some(pid);
+        if relay {
+            s.stdin = child.stdin.take();
+        }
         drop(g);
         self.apply_block(id, None);
 
@@ -458,9 +565,7 @@ impl Manager {
         {
             let (me, id, token) = (self.clone(), id.to_string(), token.clone());
             std::thread::spawn(move || {
-                for line in BufReader::new(stream).lines().map_while(Result::ok) {
-                    me.on_output(&id, &token, &line);
-                }
+                challenge::pump(stream, |line| me.on_output(&id, &token, line), |question| me.on_question(&id, &token, question));
             });
         }
         let (me, idc, tok) = (self.clone(), id.to_string(), token.clone());
@@ -472,16 +577,31 @@ impl Manager {
         let timeout = p.connect_timeout_secs.clamp(5, 600) as u64;
         let (me, idc, tok) = (self.clone(), id.to_string(), token);
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(timeout + 5));
-            let pid = {
+            let limit = Duration::from_secs(timeout + 5);
+            // An open sign-in question waits up to 5 minutes for the user
+            // (codes by email or SMS take a while); an answer restarts the
+            // normal timeout.
+            const QUESTION_WAIT: Duration = Duration::from_secs(300);
+            let mut deadline = Instant::now() + limit;
+            let pid = loop {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(200)));
                 let mut g = me.lock();
-                match g.sessions.get_mut(&idc) {
-                    Some(s) if s.token == tok && s.pid.is_some() && s.state.state() != ConnectionState::Connected => {
-                        s.last_error = Some(format!("no connection after {timeout} s"));
-                        s.pid
+                let Some(s) = g.sessions.get_mut(&idc).filter(|s| s.token == tok && s.pid.is_some() && s.state.state() != ConnectionState::Connected) else {
+                    break None;
+                };
+                if let Some(t) = s.prompt_activity {
+                    let until = t + if s.auth_prompt.is_some() { QUESTION_WAIT } else { limit };
+                    if until > Instant::now() {
+                        deadline = until;
+                        continue;
                     }
-                    _ => None,
                 }
+                s.last_error = Some(if s.auth_prompt.is_some() {
+                    "the sign-in question was not answered in time".to_string()
+                } else {
+                    format!("no connection after {timeout} s")
+                });
+                break s.pid;
             };
             if let Some(pid) = pid {
                 logf!(&idc, "timed out after {timeout} s; stopping {engine}");
@@ -526,10 +646,18 @@ impl Manager {
             }
             return;
         }
+        if s.stdin.is_some() && s.state.state() == ConnectionState::Authenticating && challenge::is_form_message(line) {
+            // Text for the next sign-in question, e.g. where the code was sent.
+            s.prompt_message.push(t.to_string());
+            if s.prompt_message.len() > 4 {
+                s.prompt_message.remove(0);
+            }
+        }
         if line.contains("CSTP connected") || line.contains("Got CONNECT response") || line.contains("Connected as ") {
             if s.state.state() == ConnectionState::Authenticating {
                 s.set(ConnectionState::Connecting);
             }
+            s.auth_prompt = None;
         } else if is_auth_failure(line) {
             s.auth_failed = true;
             s.last_error = Some("sign-in failed: check the username and password".into());
@@ -557,20 +685,47 @@ impl Manager {
         if protocol.is_openvpn() {
             ovpn::cleanup_run(id);
         }
-        let (retry, reconnect) = {
+        let (retry, reconnect, failover) = {
             let mut g = self.lock();
             let reconnect = g.cfg.profile(id).map(|p| p.reconnect.clone()).unwrap_or_default();
             let needs_pw = g.cfg.profile(id).map(|p| p.auth_method != AuthMethod::Certificate);
+            let gateways: Vec<String> = g.cfg.profile(id).map(|p| p.gateways().map(String::from).collect()).unwrap_or_default();
             let Some(s) = g.sessions.get_mut(id) else { return };
             if s.token != token {
                 return;
             }
             s.pid = None;
+            s.stdin = None;
+            s.auth_prompt = None;
             let user_stop = s.stopping || !s.want_up;
             let has_creds = s.password.is_some() || needs_pw == Some(false);
+            // Never got a tunnel from this gateway: try the next one now.
+            let failover = !user_stop
+                && !s.auth_failed
+                && has_creds
+                && s.state.state() == ConnectionState::Authenticating
+                && s.server_index + 1 < gateways.len();
+            let failover = failover.then(|| {
+                let from = gateways[s.server_index].clone();
+                s.server_index += 1;
+                s.keep_gateway = true;
+                (from, gateways[s.server_index].clone(), s.user.clone(), s.password.clone())
+            });
             let retry = !user_stop && !s.auth_failed && has_creds && reconnect.enabled;
-            (retry, reconnect)
+            if retry {
+                // Reconnect to the gateway that was working.
+                s.keep_gateway = true;
+            }
+            (retry, reconnect, failover)
         };
+        if let Some((from, to, user, pw)) = failover {
+            logf!(id, "could not connect through {from}; trying the backup gateway {to}");
+            if let Response::Error { message, .. } = self.start(id, user, pw) {
+                logf!(id, "backup gateway failed: {message}");
+                self.give_up(id, message);
+            }
+            return;
+        }
         self.teardown(id, retry);
         let mut g = self.lock();
         let Some(s) = g.sessions.get_mut(id) else { return };
@@ -662,6 +817,7 @@ impl Manager {
             let Some(s) = g.sessions.get_mut(id) else { return };
             s.want_up = false;
             s.stopping = true;
+            s.keep_gateway = false;
             if s.pid.is_some() {
                 s.set(ConnectionState::Disconnecting);
             }
@@ -678,6 +834,10 @@ impl Manager {
                 self.clear_block(id);
                 let mut g = self.lock();
                 if let Some(s) = g.sessions.get_mut(id) {
+                    if s.state.state().is_active() {
+                        // Waiting for a reconnect: end it cleanly.
+                        s.set(ConnectionState::Disconnecting);
+                    }
                     s.set(ConnectionState::Disconnected);
                     s.password = None;
                     s.stopping = false;
@@ -1052,6 +1212,8 @@ impl Manager {
                     route_count: t.map(|t| t.routes.len() + t.physical.len()).unwrap_or(0) as u32 + dns_routes as u32,
                     leak_protection_active: self.wfp.as_ref().is_some_and(|w| w.verify(id)),
                     last_error: s.last_error.clone().or_else(|| s.state.last_error().map(String::from)),
+                    attempt: s.attempt,
+                    auth_prompt: s.auth_prompt.clone(),
                 }
             })
             .collect();

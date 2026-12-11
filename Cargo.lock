@@ -2390,7 +2390,7 @@ dependencies = [
 
 [[package]]
 name = "multivpn-contracts"
-version = "0.1.12"
+version = "0.1.16"
 dependencies = [
  "multivpn-core",
  "multivpn-security",
@@ -2401,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "multivpn-core"
-version = "0.1.12"
+version = "0.1.16"
 dependencies = [
  "serde",
  "serde_json",
@@ -2410,7 +2410,7 @@ dependencies = [
 
 [[package]]
 name = "multivpn-desktop"
-version = "0.1.12"
+version = "0.1.16"
 dependencies = [
  "base64",
  "eframe",
@@ -2431,7 +2431,7 @@ dependencies = [
 
 [[package]]
 name = "multivpn-security"
-version = "0.1.12"
+version = "0.1.16"
 dependencies = [
  "serde",
  "zeroize",
@@ -2439,7 +2439,7 @@ dependencies = [
 
 [[package]]
 name = "multivpn-service"
-version = "0.1.12"
+version = "0.1.16"
 dependencies = [
  "multivpn-contracts",
  "multivpn-core",
@@ -4984,7 +4984,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.12"
+version = "0.1.16"
 dependencies = [
  "ab_glyph",
  "ico",

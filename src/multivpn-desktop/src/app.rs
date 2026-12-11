@@ -119,6 +119,12 @@ pub struct App {
     pub cert_offered: std::collections::HashSet<String>,
     /// The service has our current profiles.
     pub synced: bool,
+    /// Connects in progress, by profile id (see `connect::PendingConnect`).
+    pub pending: std::collections::HashMap<String, crate::connect::PendingConnect>,
+    /// Sign-in questions from the service already shown (by form id).
+    pub asked_forms: std::collections::HashSet<u64>,
+    /// A server question arrived: show the window if it is in the tray.
+    pub bring_to_front: bool,
     applied_theme: Option<ThemeChoice>,
     logo: Option<egui::TextureHandle>,
 }
@@ -152,6 +158,9 @@ impl App {
             first_frame: true,
             auto_signed_in: Default::default(),
             connect_queue: Default::default(),
+            pending: Default::default(),
+            asked_forms: Default::default(),
+            bring_to_front: false,
             cert_offered: Default::default(),
             synced: false,
             applied_theme: None,
@@ -301,6 +310,9 @@ impl App {
         self.handle_tray(ctx);
         if self.live_system {
             self.connect_housekeeping();
+        }
+        if std::mem::take(&mut self.bring_to_front) && self.tray.is_some() {
+            crate::tray::show_window(ctx);
         }
         self.handle_close(ctx);
 

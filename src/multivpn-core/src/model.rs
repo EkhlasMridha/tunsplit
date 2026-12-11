@@ -226,6 +226,10 @@ pub struct Profile {
     pub name: String,
     /// Hostname, IP, or https URL (path allowed, e.g. a group URL).
     pub server: String,
+    /// More gateways for the same VPN (FortiClient's "redundant gateways"):
+    /// tried in order when the connection to the current one fails.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_servers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     #[serde(default)]
@@ -247,6 +251,8 @@ pub struct Profile {
     /// Name of a Credential Manager entry. Never the secret itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_ref: Option<String>,
+    /// Authentication group (AnyConnect) or realm (Fortinet: sent as the
+    /// login URL path, like https://gateway/<realm>).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_group: Option<String>,
 
@@ -310,12 +316,18 @@ fn default_timeout() -> u32 {
 }
 
 impl Profile {
+    /// The gateways to try, main one first.
+    pub fn gateways(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.server.as_str()).chain(self.backup_servers.iter().map(String::as_str))
+    }
+
     /// Minimal profile with defaults for everything optional.
     pub fn new(id: &str, name: &str, server: &str) -> Self {
         Self {
             id: id.into(),
             name: name.into(),
             server: server.into(),
+            backup_servers: Vec::new(),
             port: None,
             protocol: Protocol::default(),
             routing_mode: RoutingMode::default(),
@@ -478,6 +490,17 @@ mod tests {
         assert_eq!(d.name, "A (copy)");
         assert!(d.credential_ref.is_none());
         assert!(!d.auto_connect);
+    }
+
+    #[test]
+    fn backup_gateways_are_optional_and_listed_after_the_main_one() {
+        let cfg = AppConfig::from_json(SAMPLE).unwrap();
+        assert!(!cfg.to_json().contains("backupServers"), "unchanged for existing configs");
+        let mut p = Profile::new("a", "A", "vpn1.example.com");
+        p.backup_servers = vec!["vpn2.example.com".into()];
+        assert_eq!(p.gateways().collect::<Vec<_>>(), ["vpn1.example.com", "vpn2.example.com"]);
+        let back = AppConfig::from_json(&AppConfig { profiles: vec![p.clone()], ..Default::default() }.to_json()).unwrap();
+        assert_eq!(back.profiles[0], p);
     }
 
     #[test]

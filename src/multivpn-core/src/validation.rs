@@ -108,6 +108,13 @@ fn valid_port_suffix(s: &str) -> bool {
         .is_some_and(|p| p != 0)
 }
 
+const MAX_BACKUP_SERVERS: usize = 8;
+
+/// A FortiGate realm: one URL path segment.
+pub fn is_valid_realm(r: &str) -> bool {
+    (1..=64).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-~".contains(&b))
+}
+
 /// Credential Manager target names we create look like "MultiVPN/<id>[/<purpose>]".
 pub fn is_valid_credential_ref(r: &str) -> bool {
     r.strip_prefix("MultiVPN/").is_some_and(|rest| {
@@ -135,6 +142,19 @@ pub fn validate_profile(p: &Profile) -> Report {
     if p.server.starts_with("http://") {
         r.push(Error, id, "server", "plain http:// servers are not allowed");
     }
+    if p.backup_servers.len() > MAX_BACKUP_SERVERS {
+        r.push(Error, id, "backupServers", format!("at most {MAX_BACKUP_SERVERS} backup gateways"));
+    }
+    for (i, b) in p.backup_servers.iter().enumerate() {
+        if !is_valid_server(b) || b.starts_with("http://") {
+            r.push(Error, id, format!("backupServers[{i}]"), format!("backup gateway '{b}' must be a hostname, IP address or https:// URL"));
+        } else if p.gateways().filter(|g| g.eq_ignore_ascii_case(b)).count() > 1 {
+            r.push(Warning, id, format!("backupServers[{i}]"), format!("gateway '{b}' is listed twice"));
+        }
+    }
+    if p.protocol.is_openvpn() && !p.backup_servers.is_empty() {
+        r.push(Error, id, "backupServers", "OpenVPN profiles take their servers from the .ovpn file");
+    }
     if p.port == Some(0) {
         r.push(Error, id, "port", "port must be 1-65535");
     }
@@ -149,7 +169,14 @@ pub fn validate_profile(p: &Profile) -> Report {
         }
     }
     if let Some(g) = &p.auth_group {
-        if !is_safe_text(g, 128) {
+        if p.protocol == crate::model::Protocol::Fortinet {
+            // Sent as the login URL path.
+            if !is_valid_realm(g) {
+                r.push(Error, id, "authGroup", "realm must be 1-64 letters, digits, '.', '_', '-' or '~'");
+            } else if p.server.trim_start_matches("https://").contains('/') {
+                r.push(Warning, id, "authGroup", "the server address already has a path; the realm replaces it");
+            }
+        } else if !is_safe_text(g, 128) {
             r.push(Error, id, "authGroup", "auth group must be printable and at most 128 characters");
         }
     }
@@ -284,6 +311,31 @@ mod tests {
         let r = validate_profile(&ok_profile());
         assert!(r.is_valid(), "{:?}", r.issues);
         assert_eq!(r.warnings().count(), 0);
+    }
+
+    #[test]
+    fn fortinet_realm_and_backup_gateways() {
+        let mut p = ok_profile();
+        p.protocol = Protocol::Fortinet;
+        p.auth_group = Some("sslvpn-users".into());
+        assert!(validate_profile(&p).is_valid());
+        for bad in ["a b", "x/y", "a?b", "", "../x"] {
+            p.auth_group = Some(bad.into());
+            assert_eq!(fields(&validate_profile(&p)), ["authGroup"], "{bad}");
+        }
+        p.auth_group = Some("users".into());
+        p.server = "https://vpn.example.com/old".into();
+        assert!(validate_profile(&p).warnings().any(|i| i.field == "authGroup"));
+
+        let mut p = ok_profile();
+        p.backup_servers = vec!["vpn2.example.com".into(), "https://198.51.100.7:10443".into()];
+        assert!(validate_profile(&p).is_valid());
+        p.backup_servers.push("bad host; calc".into());
+        assert_eq!(fields(&validate_profile(&p)), ["backupServers[2]"]);
+        p.backup_servers = vec!["VPN.example.com".into()];
+        assert!(validate_profile(&p).warnings().any(|i| i.field == "backupServers[0]"), "duplicate of the main server");
+        p.backup_servers = (0..9).map(|i| format!("vpn{i}.example.com")).collect();
+        assert!(fields(&validate_profile(&p)).contains(&"backupServers"));
     }
 
     #[test]

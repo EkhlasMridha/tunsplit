@@ -1,6 +1,8 @@
 //! Connecting through the service: profile sync, sign-in prompts and saved
 //! passwords. The app never starts OpenConnect itself.
 
+use std::time::{Duration, Instant};
+
 use multivpn_contracts::{AuthField, AuthPrompt, Request, Response};
 use multivpn_security::Secret;
 
@@ -15,6 +17,29 @@ pub fn untrusted_pin(error: &str) -> Option<String> {
     let i = error.find("pin-sha256:")?;
     let pin: String = error[i..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | ':' | '-')).collect();
     (pin.len() > "pin-sha256:".len()).then_some(pin)
+}
+
+/// A Connect the user pressed that has not finished yet. The dashboard shows
+/// a progress indicator for it instead of the previous attempt's result.
+#[derive(Debug, Clone)]
+pub struct PendingConnect {
+    pub since: Instant,
+    /// The service's attempt counter when Connect was pressed.
+    pub attempt_before: u64,
+    /// The service has shown this attempt (a new counter, or progress).
+    pub started: bool,
+}
+
+/// Forget a pending Connect that the service never picked up.
+const PENDING_GIVE_UP: Duration = Duration::from_secs(30);
+
+/// What the progress indicator shows for one profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Progress {
+    pub text: String,
+    pub step: u8,
+    pub steps: u8,
+    pub elapsed_secs: u64,
 }
 
 /// State of the sign-in dialog.
@@ -68,19 +93,110 @@ impl App {
             self.toast(format!("Connect {name}: {reason}"), ToastKind::Error);
             return;
         }
+        // Show progress from the moment Connect is pressed.
+        let attempt_before = self.service_state().session(id).map(|s| s.attempt).unwrap_or(0);
+        self.pending.insert(id.to_string(), PendingConnect { since: Instant::now(), attempt_before, started: false });
         if let Err(e) = self.push_profile(id) {
+            self.pending.remove(id);
             self.toast(format!("Connect {name}: {e}"), ToastKind::Error);
             return;
         }
         let prefix = format!("{id}|");
         self.cert_offered.retain(|k| !k.starts_with(&prefix));
-        match crate::service::call(Request::Connect { profile_id: id.to_string() }) {
-            Ok(Response::Ok) => self.toast(format!("Connecting {name}…"), ToastKind::Info),
+        let reply = crate::service::call(Request::Connect { profile_id: id.to_string() });
+        crate::service::poke();
+        match reply {
+            Ok(Response::Ok) => {}
             Ok(Response::AuthPrompt(prompt)) => self.answer_prompt(prompt, name),
-            Ok(Response::Error { message, .. }) => self.toast(format!("Connect {name} failed: {message}"), ToastKind::Error),
-            Ok(other) => self.toast(format!("Connect {name}: unexpected reply {other:?}"), ToastKind::Error),
-            Err(e) => self.toast(format!("Connect {name} failed: {e}"), ToastKind::Error),
+            Ok(Response::Error { message, .. }) => self.connect_failed(id, &name, &message),
+            Ok(other) => self.connect_failed(id, &name, &format!("unexpected reply {other:?}")),
+            Err(e) => self.connect_failed(id, &name, &e.to_string()),
         }
+    }
+
+    fn connect_failed(&mut self, id: &str, name: &str, message: &str) {
+        self.pending.remove(id);
+        self.toast(format!("Connect {name} failed: {message}"), ToastKind::Error);
+    }
+
+    /// Stop a connection that is still starting (or waiting to reconnect).
+    pub fn cancel_connect(&mut self, id: &str) {
+        self.pending.remove(id);
+        let name = self.profile(id).map(|p| p.name.clone()).unwrap_or_else(|| id.to_string());
+        self.request_service(Request::Disconnect { profile_id: id.to_string() }, &format!("Cancel {name}"));
+        crate::service::poke();
+    }
+
+    /// The progress indicator for a profile, if a connection is starting.
+    pub fn progress(&self, id: &str) -> Option<Progress> {
+        let pending = self.pending.get(id);
+        let state = self.service_state();
+        let session = state.session(id).filter(|s| s.in_progress() || pending.is_some_and(|p| p.started));
+        let elapsed_secs = pending.map(|p| p.since.elapsed().as_secs()).unwrap_or(0);
+        let signing_in = matches!(&self.dialog, Some(Dialog::SignIn(s)) if s.prompt.profile_id == id);
+        let steps = 3;
+        let (text, step) = match session.map(|s| s.state.as_str()) {
+            _ if signing_in => ("Waiting for you to sign in…".to_string(), 1),
+            Some("Authenticating") => ("Signing in…".to_string(), 1),
+            Some("Connecting") => ("Connecting to the server…".to_string(), 2),
+            Some("ConfiguringNetwork") => ("Applying routes and DNS…".to_string(), 3),
+            Some("Reconnecting") => ("Connection lost. Reconnecting…".to_string(), 1),
+            Some("Disconnecting") => ("Disconnecting…".to_string(), 1),
+            _ if pending.is_some_and(|p| !p.started) => ("Starting…".to_string(), 1),
+            _ => return None,
+        };
+        Some(Progress { text, step, steps, elapsed_secs })
+    }
+
+    /// Resolve pending Connects from the service's state, so the result of
+    /// the new attempt (not the previous one) is what the user sees.
+    /// Show a sign-in question the server asked mid-connection (a one-time
+    /// code, FortiToken, or the password again), once per question.
+    pub(crate) fn show_server_questions(&mut self) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let state = self.service_state();
+        let crate::service::ServiceState::Running { sessions, .. } = &state else { return };
+        let Some(prompt) = sessions.iter().filter_map(|s| s.auth_prompt.clone()).find(|p| !self.asked_forms.contains(&p.form_id)) else { return };
+        self.asked_forms.insert(prompt.form_id);
+        let profile_name = self.profile(&prompt.profile_id).map(|p| p.name.clone()).unwrap_or_else(|| prompt.profile_id.clone());
+        let values = vec![String::new(); prompt.fields.len()];
+        self.dialog = Some(Dialog::SignIn(SignIn { prompt, profile_name, values, remember: false, error: None }));
+        // The question may come while the window is hidden in the tray.
+        self.bring_to_front = true;
+    }
+
+    pub(crate) fn track_pending(&mut self) {
+        let state = self.service_state();
+        let mut finished = Vec::new();
+        for (id, p) in self.pending.iter_mut() {
+            let signing_in = matches!(&self.dialog, Some(Dialog::SignIn(s)) if s.prompt.profile_id == *id);
+            if let Some(s) = state.session(id) {
+                if s.attempt > p.attempt_before || s.in_progress() {
+                    p.started = true;
+                }
+                if p.started && !s.in_progress() {
+                    finished.push((id.clone(), s.connected, s.last_error.clone()));
+                    continue;
+                }
+            }
+            if !p.started && !signing_in && p.since.elapsed() > PENDING_GIVE_UP {
+                finished.push((id.clone(), false, None));
+            }
+        }
+        for (id, connected, error) in finished {
+            self.pending.remove(&id);
+            let name = self.profile(&id).map(|p| p.name.clone()).unwrap_or_else(|| id.clone());
+            if connected {
+                self.toast(format!("Connected {name}"), ToastKind::Success);
+            } else if let Some(e) = error {
+                self.toast(format!("Connect {name} failed: {e}"), ToastKind::Error);
+            }
+        }
+        let busy = !self.pending.is_empty()
+            || matches!(&state, crate::service::ServiceState::Running { sessions, .. } if sessions.iter().any(|s| s.in_progress()));
+        crate::service::set_fast_polling(busy);
     }
 
     /// Use the saved password if there is one; otherwise ask.
@@ -101,7 +217,7 @@ impl App {
                 match crate::service::call(Request::SubmitAuth { profile_id: id.clone(), form_id: prompt.form_id, fields }) {
                     Ok(Response::Ok) => {
                         self.auto_signed_in.insert(id);
-                        self.toast(format!("Connecting {profile_name}…"), ToastKind::Info);
+                        crate::service::poke();
                         return;
                     }
                     // The saved value is unusable: ask instead.
@@ -124,19 +240,19 @@ impl App {
     fn submit(&mut self, id: &str, form_id: u64, fields: Vec<AuthField>, name: &str) -> bool {
         match crate::service::call(Request::SubmitAuth { profile_id: id.to_string(), form_id, fields }) {
             Ok(Response::Ok) => {
-                self.toast(format!("Connecting {name}…"), ToastKind::Info);
+                crate::service::poke();
                 true
             }
             Ok(Response::Error { message, .. }) => {
-                self.toast(format!("Connect {name} failed: {message}"), ToastKind::Error);
+                self.connect_failed(id, name, &message);
                 false
             }
             Ok(other) => {
-                self.toast(format!("Connect {name}: unexpected reply {other:?}"), ToastKind::Error);
+                self.connect_failed(id, name, &format!("unexpected reply {other:?}"));
                 false
             }
             Err(e) => {
-                self.toast(format!("Connect {name} failed: {e}"), ToastKind::Error);
+                self.connect_failed(id, name, &e.to_string());
                 false
             }
         }
@@ -155,7 +271,9 @@ impl App {
             if f.name == "password" {
                 password = Some(Secret::new(v.clone()));
             }
-            fields.push(AuthField { name: f.name.clone(), value: Secret::new(if f.secret { v.clone() } else { v.trim().to_string() }) });
+            // Codes are often pasted with spaces around them.
+            let keep_as_typed = f.secret && f.name != "code";
+            fields.push(AuthField { name: f.name.clone(), value: Secret::new(if keep_as_typed { v.clone() } else { v.trim().to_string() }) });
         }
         if !self.submit(&id, s.prompt.form_id, fields, &s.profile_name) {
             return;
@@ -202,6 +320,8 @@ impl App {
     /// Called every frame: continue queued connects and forget saved
     /// passwords that the server rejected.
     pub fn connect_housekeeping(&mut self) {
+        self.track_pending();
+        self.show_server_questions();
         if self.dialog.is_none() {
             if let Some(id) = self.connect_queue.pop_front() {
                 self.connect_profile(&id);

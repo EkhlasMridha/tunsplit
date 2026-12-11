@@ -41,6 +41,7 @@ impl EditorTab {
     fn for_field(field: &str) -> EditorTab {
         match field {
             "name" | "server" | "id" | "routingMode" | "openvpnConfig" => EditorTab::General,
+            f if f.starts_with("backupServers") => EditorTab::General,
             "username" | "authGroup" | "credentialRef" => EditorTab::Authentication,
             "caCertPath" | "clientCertPath" | "serverCertPin" | "clientKeyCredentialRef" => EditorTab::Certificates,
             f if f.starts_with("dnsServers") => EditorTab::Dns,
@@ -62,6 +63,8 @@ pub struct Editor {
     pub new_rule_error: Option<String>,
     pub dns_text: String,
     pub dns_error: Option<String>,
+    /// Backup gateways as typed (one per line or comma-separated).
+    pub backup_text: String,
     pub show_errors: bool,
     /// Result of the last "Replace .ovpn file" (shown under the button).
     pub notice: Option<String>,
@@ -70,7 +73,9 @@ pub struct Editor {
 impl Editor {
     fn new(draft: Profile, original: Option<Profile>) -> Self {
         let dns_text = draft.dns_servers.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(", ");
+        let backup_text = draft.backup_servers.join(", ");
         Self {
+            backup_text,
             draft,
             original,
             tab: EditorTab::General,
@@ -620,6 +625,21 @@ impl App {
             } else {
                 text_field(ui, "Server", &mut ed.draft.server, "vpn.example.com or https://vpn.example.com/group");
                 issue_row(ui, r, "server", se);
+                let l = ui.label("Backup gateways");
+                ui.vertical(|ui| {
+                    let resp = ui
+                        .add(egui::TextEdit::singleline(&mut ed.backup_text).desired_width(320.0).hint_text("optional: vpn2.example.com, vpn3.example.com"))
+                        .labelled_by(l.id);
+                    if resp.changed() {
+                        ed.draft.backup_servers = split_values(&ed.backup_text).map(str::to_string).collect();
+                    }
+                    ui.label(RichText::new("Tried in order when the server above cannot be reached.").weak().small());
+                    for (i, _) in ed.draft.backup_servers.iter().enumerate() {
+                        show_issue(ui, r, &format!("backupServers[{i}]"), se);
+                    }
+                    show_issue(ui, r, "backupServers", se);
+                });
+                ui.end_row();
             }
             ui.label("Profile ID");
             ui.label(RichText::new(if ed.draft.id.is_empty() { "(from the name)".to_string() } else { ed.draft.id.clone() }).monospace())
@@ -996,7 +1016,12 @@ fn tab_auth(ui: &mut egui::Ui, ed: &mut Editor, r: &Report, saved: bool) -> bool
         ui.end_row();
         opt_text_field(ui, "Username", &mut ed.draft.username, "your VPN user name");
         issue_row(ui, r, "username", se);
-        opt_text_field(ui, "Group (optional)", &mut ed.draft.auth_group, "authentication group / realm");
+        if ed.draft.protocol == Protocol::Fortinet {
+            opt_text_field(ui, "Realm (optional)", &mut ed.draft.auth_group, "e.g. sslvpn-users (https://gateway/<realm>)");
+        } else {
+            opt_text_field(ui, "Group (optional)", &mut ed.draft.auth_group, "authentication group / realm");
+        }
+        issue_row(ui, r, "authGroup", se);
         ui.label("Password");
         ui.label(
             RichText::new("Asked for when you connect, and optionally remembered in Windows Credential Manager. It is never written to the profile file.")
@@ -1019,7 +1044,13 @@ fn tab_auth(ui: &mut egui::Ui, ed: &mut Editor, r: &Report, saved: bool) -> bool
             ui.label(RichText::new("Browser (SAML) sign-in is not supported yet. Connecting this profile will fail.").color(warn_color()));
         }
         AuthMethod::PasswordOtp => {
-            ui.label(RichText::new("One-time codes are not supported yet. Connecting this profile will fail.").color(warn_color()));
+            ui.label(RichText::new(
+                "After your password, TunSplit shows the server's next question: a FortiToken code, a code sent by email or SMS, or another challenge. \
+                 Codes are never saved.",
+            ).weak());
+            if ed.draft.protocol == Protocol::Fortinet {
+                ui.label(RichText::new("FortiToken push: leave the code empty and approve the notification on your phone.").weak());
+            }
         }
         _ => {}
     }
@@ -1029,7 +1060,7 @@ fn tab_auth(ui: &mut egui::Ui, ed: &mut Editor, r: &Report, saved: bool) -> bool
 fn auth_label(m: AuthMethod) -> &'static str {
     match m {
         AuthMethod::Password => "Username and password",
-        AuthMethod::PasswordOtp => "Password + one-time code (MFA)",
+        AuthMethod::PasswordOtp => "Password + one-time code (FortiToken, email, SMS)",
         AuthMethod::Certificate => "Client certificate",
         AuthMethod::ExternalBrowser => "Browser sign-in (SAML)",
     }
@@ -1172,7 +1203,7 @@ fn proto_label(p: Protocol) -> &'static str {
         Protocol::Nc => "Juniper Network Connect (unverified)",
         Protocol::Pulse => "Pulse Secure (unverified)",
         Protocol::F5 => "F5 BIG-IP (unverified)",
-        Protocol::Fortinet => "Fortinet (unverified)",
+        Protocol::Fortinet => "Fortinet FortiGate SSL VPN (unverified)",
         Protocol::Array => "Array Networks (unverified)",
         Protocol::Openvpn => "OpenVPN (imported .ovpn profile)",
     }

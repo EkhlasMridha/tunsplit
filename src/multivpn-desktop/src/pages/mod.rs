@@ -96,6 +96,11 @@ impl App {
                                 });
                             }
                             ui.end_row();
+                            if let Some(h) = &f.hint {
+                                ui.label("");
+                                ui.label(RichText::new(h).weak().small());
+                                ui.end_row();
+                            }
                         }
                     });
                     if s.prompt.fields.iter().any(|f| f.name == "password") {
@@ -115,7 +120,7 @@ impl App {
                     });
                 });
                 if submit {
-                    let missing = s.prompt.fields.iter().zip(&s.values).find(|(_, v)| v.trim().is_empty()).map(|(f, _)| f.label.clone());
+                    let missing = s.prompt.fields.iter().zip(&s.values).find(|(f, v)| !f.optional && v.trim().is_empty()).map(|(f, _)| f.label.clone());
                     if let Some(l) = missing {
                         s.error = Some(format!("{l} is required."));
                         self.dialog = Some(Dialog::SignIn(s));
@@ -125,6 +130,7 @@ impl App {
                 } else if cancel {
                     let (id, form) = (s.prompt.profile_id.clone(), s.prompt.form_id);
                     action = Some(Box::new(move |app: &mut App| {
+                        app.pending.remove(&id);
                         let _ = crate::service::call(multivpn_contracts::Request::CancelAuth { profile_id: id, form_id: form });
                         app.connect_queue.clear();
                     }));

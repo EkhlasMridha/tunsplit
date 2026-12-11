@@ -107,6 +107,16 @@ pub struct SessionStatus {
     /// True only when WFP enforcement is installed *and* verified.
     pub leak_protection_active: bool,
     pub last_error: Option<String>,
+    /// Counts connection attempts for this profile. The app compares it with
+    /// the value it saw when Connect was pressed, so an old attempt's
+    /// "Failed" is not mistaken for the result of the new one.
+    #[serde(default)]
+    pub attempt: u64,
+    /// A sign-in question the server asked during the connection (a
+    /// one-time code, FortiToken, or the password again after a typo). The
+    /// app shows it and answers with SubmitAuth using its form id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_prompt: Option<AuthPrompt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,7 +127,7 @@ pub struct EngineStatus {
     pub conflicts: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthPrompt {
     pub profile_id: String,
@@ -126,13 +136,19 @@ pub struct AuthPrompt {
     pub fields: Vec<AuthPromptField>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthPromptField {
     pub name: String,
     pub label: String,
     pub secret: bool,
     pub choices: Vec<String>,
+    /// May be left empty (e.g. a FortiToken code: empty asks for a push).
+    #[serde(default)]
+    pub optional: bool,
+    /// Shown under the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 /// Predicted vs observed are separate on purpose (requirements §14).

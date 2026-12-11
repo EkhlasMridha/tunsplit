@@ -296,6 +296,139 @@ fn connect_controls_disabled_without_service() {
     assert!(visible(&h, "background service is not running"));
 }
 
+fn session(id: &str, state: &str, attempt: u64, error: Option<&str>) -> crate::service::SessionView {
+    crate::service::SessionView {
+        profile_id: id.into(),
+        state: state.into(),
+        connected: state == "Connected",
+        tunnel_ipv4: None,
+        connected_since_unix: None,
+        bytes_in: None,
+        bytes_out: None,
+        route_count: 0,
+        leak_protection_active: false,
+        last_error: error.map(String::from),
+        attempt,
+        auth_prompt: None,
+    }
+}
+
+fn set_service(h: &mut Harness<'_, App>, sessions: Vec<crate::service::SessionView>) {
+    *h.state().service.lock().unwrap() = crate::service::ServiceState::Running { version: "test".into(), sessions };
+    h.state_mut().track_pending();
+    h.run_ok();
+}
+
+#[test]
+fn connect_shows_progress_instead_of_the_previous_failure() {
+    let mut h = harness(app_with("progress", vec![office()]));
+    // The previous attempt failed.
+    set_service(&mut h, vec![session("office", "Failed", 1, Some("sign-in failed"))]);
+    assert!(visible(&h, "Last attempt: sign-in failed"));
+
+    // Connect pressed: the service has not reported the new attempt yet.
+    h.state_mut().pending.insert(
+        "office".into(),
+        crate::connect::PendingConnect { since: std::time::Instant::now(), attempt_before: 1, started: false },
+    );
+    set_service(&mut h, vec![session("office", "Failed", 1, Some("sign-in failed"))]);
+    assert!(visible(&h, "Starting…"), "a loader, not the old result");
+    assert!(!visible(&h, "Last attempt"), "the previous failure is hidden");
+    assert!(!visible(&h, "● Failed"));
+    assert!(!is_disabled(&h, "Cancel"));
+
+    set_service(&mut h, vec![session("office", "Authenticating", 2, None)]);
+    assert!(visible(&h, "Signing in…"));
+    set_service(&mut h, vec![session("office", "ConfiguringNetwork", 2, None)]);
+    assert!(visible(&h, "Applying routes and DNS…"));
+    assert!(visible(&h, "Step 3 of 3"));
+
+    set_service(&mut h, vec![session("office", "Connected", 2, None)]);
+    assert!(h.state().pending.is_empty(), "resolved by the new attempt");
+    assert!(visible(&h, "● Connected"));
+    assert!(h.state().toasts.iter().any(|t| t.text == "Connected Office VPN"));
+}
+
+#[test]
+fn a_new_attempt_that_fails_is_reported_once_it_ends() {
+    let mut h = harness(app_with("progress-fail", vec![office()]));
+    h.state_mut().pending.insert(
+        "office".into(),
+        crate::connect::PendingConnect { since: std::time::Instant::now(), attempt_before: 3, started: false },
+    );
+    // The attempt failed between two polls: only the counter shows it is new.
+    set_service(&mut h, vec![session("office", "Failed", 4, Some("server unreachable"))]);
+    assert!(h.state().pending.is_empty());
+    assert!(visible(&h, "Last attempt: server unreachable"));
+    assert!(h.state().toasts.iter().any(|t| t.text.contains("server unreachable")));
+}
+
+fn forti() -> Profile {
+    let mut p = Profile::new("forti", "Forti VPN", "vpn.example.com").with_rule(RuleKind::Cidr, "10.230.0.0/24");
+    p.protocol = multivpn_core::model::Protocol::Fortinet;
+    p.username = Some("carol".into());
+    p
+}
+
+#[test]
+fn fortinet_profiles_offer_realm_codes_and_backup_gateways() {
+    let mut h = harness(app_with("forti", vec![forti()]));
+    click(&mut h, "VPN profiles");
+    click(&mut h, "⚪ Forti VPN");
+    type_into(&mut h, "Backup gateways", "vpn2.example.com, https://198.51.100.7:10443");
+    assert_eq!(h.state().editor.as_ref().unwrap().draft.backup_servers, ["vpn2.example.com", "https://198.51.100.7:10443"]);
+
+    tab(&mut h, "Authentication");
+    assert!(visible(&h, "Realm (optional)"), "FortiGate realms, not AnyConnect groups");
+    type_into(&mut h, "Realm (optional)", "sslvpn-users");
+    h.state_mut().editor.as_mut().unwrap().draft.auth_method = multivpn_core::model::AuthMethod::PasswordOtp;
+    h.run_ok();
+    assert!(visible(&h, "FortiToken push"));
+    assert!(!visible(&h, "not supported"));
+
+    click(&mut h, "Save");
+    let p = h.state().cfg.profile("forti").unwrap().clone();
+    assert_eq!(p.auth_group.as_deref(), Some("sslvpn-users"));
+    assert_eq!(p.backup_servers.len(), 2);
+}
+
+#[test]
+fn a_code_requested_by_the_server_is_asked_for_once() {
+    let mut h = harness(app_with("question", vec![forti()]));
+    let prompt = multivpn_contracts::AuthPrompt {
+        profile_id: "forti".into(),
+        form_id: 41,
+        banner: Some("Enter the code sent to c***@example.com".into()),
+        fields: vec![multivpn_contracts::AuthPromptField {
+            name: "code".into(),
+            label: "Code".into(),
+            secret: true,
+            choices: vec![],
+            optional: true,
+            hint: Some("Leave empty to get a FortiToken push notification on your phone instead.".into()),
+        }],
+    };
+    let mut s = session("forti", "Authenticating", 1, None);
+    s.auth_prompt = Some(prompt);
+    set_service(&mut h, vec![s.clone()]);
+    h.state_mut().show_server_questions();
+    h.run_ok();
+    assert!(visible(&h, "Sign in to Forti VPN"));
+    assert!(visible(&h, "Enter the code sent to"), "the server's message is shown");
+    assert!(visible(&h, "FortiToken push notification"));
+    assert!(visible(&h, "Waiting for you to sign in"), "the card shows what it waits for");
+
+    // Empty is allowed (push); the answer goes to the service.
+    click(&mut h, "Connect");
+    assert!(!visible(&h, "Code is required"));
+    assert!(h.state().dialog.is_none());
+
+    // The same question is not shown again while the service still lists it.
+    h.state_mut().show_server_questions();
+    h.run_ok();
+    assert!(h.state().dialog.is_none());
+}
+
 #[test]
 fn export_excludes_credentials() {
     let mut p = office();
@@ -356,5 +489,14 @@ fn snapshots_for_review() {
         shot(&mut h, "6-tester");
         click(&mut h, "Settings");
         shot(&mut h, "7-settings");
+
+        // A connect in progress.
+        click(&mut h, "Dashboard");
+        h.state_mut().pending.insert(
+            "office".into(),
+            crate::connect::PendingConnect { since: std::time::Instant::now(), attempt_before: 0, started: false },
+        );
+        set_service(&mut h, vec![session("office", "Connecting", 1, None), session("client", "Failed", 1, Some("sign-in failed"))]);
+        shot(&mut h, "8-dashboard-connecting");
     }
 }

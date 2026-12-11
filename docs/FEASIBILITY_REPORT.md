@@ -138,7 +138,8 @@ Status as of 2026-12-04. "Verified" means tested on this machine; see TEST_RESUL
 | WFP leak protection (block profile prefixes except through its tunnel; block while down) | Implemented and verified for IPv4 |
 | Reconnect with backoff; auth failures not retried; clean Ctrl+C logout | Implemented and verified |
 | GUI: connect/disconnect, sign-in dialog, Credential Manager, profile sync, tray | Implemented and verified through UI Automation |
-| OTP / multi-step forms / SAML sign-in | Not implemented (refused with a clear message) |
+| OTP / multi-step forms | Implemented for OpenConnect profiles ("Password + one-time code"); not tested against a real gateway |
+| SAML sign-in | Not implemented (refused with a clear message) |
 | Other OpenConnect protocols, client certificates, DTLS | Implemented as options, **not verified** |
 | Installer: app, service (LocalSystem, auto start, restart on failure), OpenConnect engine, license texts | Implemented; install/uninstall result in TEST_RESULTS.md |
 | Code signing | Not done (no certificate) |

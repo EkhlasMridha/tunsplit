@@ -12,6 +12,7 @@
 //!   ovpn-hook         called by OpenVPN's --route-up
 //!   ctrl-c <pid>      helper: send Ctrl+C to one OpenConnect process
 
+mod challenge;
 mod dns;
 mod hook;
 mod ipc;

@@ -13,7 +13,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use multivpn_core::model::{AuthMethod, CertValidation, LogLevel, Profile};
+use multivpn_core::model::{AuthMethod, CertValidation, LogLevel, Profile, Protocol};
 use multivpn_security::Secret;
 
 /// A new console without a window: OpenConnect gets a console of its own
@@ -55,7 +55,12 @@ pub fn build_args(p: &Profile, user: Option<&str>, with_password: bool, script: 
         a.push(format!("--user={u}"));
     }
     if let Some(g) = p.auth_group.as_deref().filter(|g| !g.is_empty()) {
-        a.push(format!("--authgroup={g}"));
+        if p.protocol == Protocol::Fortinet {
+            // A FortiGate realm is the login URL path (https://gateway/<realm>).
+            a.push(format!("--usergroup={g}"));
+        } else {
+            a.push(format!("--authgroup={g}"));
+        }
     }
     if let Some(pin) = p.server_cert_pin.as_deref().filter(|s| !s.is_empty()) {
         a.push(format!("--servercert={pin}"));
@@ -97,7 +102,9 @@ pub fn enable_ctrl_c_inheritance() {
     }
 }
 
-pub fn spawn(p: &Profile, user: Option<&str>, password: Option<&Secret>, token: &str, script: &Path) -> std::io::Result<Child> {
+/// `keep_stdin`: leave stdin open (in `Child::stdin`) after the password,
+/// so later sign-in questions (one-time codes) can be answered.
+pub fn spawn(p: &Profile, user: Option<&str>, password: Option<&Secret>, token: &str, script: &Path, keep_stdin: bool) -> std::io::Result<Child> {
     let engine = engine_path();
     if !engine.exists() {
         return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("OpenConnect engine not found at {}", engine.display())));
@@ -117,7 +124,12 @@ pub fn spawn(p: &Profile, user: Option<&str>, password: Option<&Secret>, token: 
             stdin.write_all(pw.expose().as_bytes())?;
             stdin.write_all(b"\n")?;
         }
-        // Dropping stdin closes it: with --non-inter any further prompt fails fast.
+        if keep_stdin {
+            stdin.flush()?;
+            child.stdin = Some(stdin);
+        }
+        // Otherwise dropping stdin closes it: with --non-inter any further
+        // prompt fails fast.
     }
     Ok(child)
 }
@@ -176,6 +188,19 @@ mod tests {
         assert_eq!(a.last().unwrap(), "https://vpn.example.com:4431");
         assert!(a.iter().any(|x| x == r"--script=C:\Program Files\MultiVPN Manager\multivpn-hook.js"));
         assert!(!a.iter().any(|x| x.contains("hunter2")));
+    }
+
+    #[test]
+    fn fortinet_realm_is_the_login_path() {
+        let mut p = Profile::new("forti", "Forti", "vpn.example.com");
+        p.auth_group = Some("sslvpn-users".into());
+        let script = Path::new("hook.js");
+        assert!(build_args(&p, None, true, script).contains(&"--authgroup=sslvpn-users".to_string()), "AnyConnect: group");
+        p.protocol = Protocol::Fortinet;
+        let a = build_args(&p, None, true, script);
+        assert!(a.contains(&"--usergroup=sslvpn-users".to_string()));
+        assert!(a.contains(&"--protocol=fortinet".to_string()));
+        assert!(!a.iter().any(|x| x.starts_with("--authgroup")));
     }
 
     #[test]

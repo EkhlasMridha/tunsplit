@@ -133,13 +133,17 @@ impl App {
 
         let mut go_edit = None;
         let mut req = None;
+        let mut cancel = None;
         for p in &self.cfg.profiles {
             let s = state.session(&p.id);
-            let connected = s.is_some_and(|s| s.connected);
-            let failed = s.is_some_and(|s| s.state == "Failed");
+            let progress = self.progress(&p.id);
+            let connected = s.is_some_and(|s| s.connected) && progress.is_none();
+            // While a new attempt runs, the previous attempt's result is not shown.
+            let failed = s.is_some_and(|s| s.failed()) && progress.is_none();
             let (status, col) = match s {
+                _ if progress.is_some() => ("◌ Connecting".to_string(), theme::accent(ui)),
                 Some(s) if s.connected => ("● Connected".to_string(), ok_color()),
-                Some(s) if s.state == "Failed" => ("● Failed".to_string(), err_color()),
+                Some(s) if s.failed() => ("● Failed".to_string(), err_color()),
                 Some(s) if s.state != "Disconnected" => (format!("● {}", s.state), warn_color()),
                 _ if !p.enabled => ("⏸ Disabled".to_string(), ui.visuals().weak_text_color()),
                 _ => ("○ Disconnected".to_string(), ui.visuals().weak_text_color()),
@@ -177,7 +181,26 @@ impl App {
                                     .on_hover_text("Conflicting rules. Open the Routing page for details.");
                             }
                         });
-                        if failed {
+                        if let Some(pr) = &progress {
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new().size(14.0).color(theme::accent(ui)));
+                                ui.label(RichText::new(&pr.text).strong());
+                            });
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for i in 1..=pr.steps {
+                                    let c = if i <= pr.step { theme::accent(ui) } else { ui.visuals().weak_text_color().gamma_multiply(0.5) };
+                                    let (r, _) = ui.allocate_exact_size(egui::vec2(26.0, 4.0), egui::Sense::hover());
+                                    ui.painter().rect_filled(r, 2.0, c);
+                                }
+                                let mut note = format!("  Step {} of {}", pr.step, pr.steps);
+                                if pr.elapsed_secs >= 3 {
+                                    note.push_str(&format!(" · {}", fmt_duration(pr.elapsed_secs)));
+                                }
+                                ui.label(RichText::new(note).small().color(ui.visuals().weak_text_color()));
+                            });
+                        } else if failed {
                             if let Some(e) = s.and_then(|s| s.last_error.clone()) {
                                 ui.label(RichText::new(format!("Last attempt: {e}")).small().color(err_color()));
                             }
@@ -186,6 +209,12 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let hint = reason.unwrap_or(if p.enabled { "" } else { "This profile is disabled." });
                         let enabled = reason.is_none() && p.enabled;
+                        if progress.is_some() {
+                            if ui.add_enabled(reason.is_none(), egui::Button::new("Cancel")).on_hover_text("Stop connecting this profile").clicked() {
+                                cancel = Some(p.id.clone());
+                            }
+                            return;
+                        }
                         let button = if connected { egui::Button::new("Disconnect") } else { theme::primary_button(ui, "Connect") };
                         if ui.add_enabled(enabled, button).on_disabled_hover_text(hint).clicked() {
                             req = Some(if connected {
@@ -198,6 +227,9 @@ impl App {
                 });
             });
             ui.add_space(6.0);
+        }
+        if let Some(id) = cancel {
+            self.cancel_connect(&id);
         }
         if let Some(id) = go_edit {
             self.open_editor(&id);

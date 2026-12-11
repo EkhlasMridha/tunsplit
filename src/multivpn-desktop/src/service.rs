@@ -5,6 +5,7 @@
 //! says why, instead of pretending.
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,6 +34,22 @@ pub struct SessionView {
     pub route_count: u32,
     pub leak_protection_active: bool,
     pub last_error: Option<String>,
+    /// Connection attempt counter from the service (0 = older service).
+    pub attempt: u64,
+    /// A sign-in question the server asked during the connection.
+    pub auth_prompt: Option<multivpn_contracts::AuthPrompt>,
+}
+
+impl SessionView {
+    /// Between pressing Connect and the result: signing in, connecting,
+    /// applying routes, or waiting to reconnect.
+    pub fn in_progress(&self) -> bool {
+        matches!(self.state.as_str(), "Authenticating" | "Connecting" | "ConfiguringNetwork" | "Reconnecting" | "Disconnecting")
+    }
+
+    pub fn failed(&self) -> bool {
+        self.state == "Failed"
+    }
 }
 
 impl From<&SessionStatus> for SessionView {
@@ -48,6 +65,8 @@ impl From<&SessionStatus> for SessionView {
             route_count: s.route_count,
             leak_protection_active: s.leak_protection_active,
             last_error: s.last_error.clone(),
+            attempt: s.attempt,
+            auth_prompt: s.auth_prompt.clone(),
         }
     }
 }
@@ -138,8 +157,24 @@ pub fn poll_once() -> ServiceState {
     }
 }
 
-/// Background poller: checks every few seconds (cheap: one pipe open) and
-/// wakes the UI only when something changed.
+/// While true the poller checks twice a second (a connection is starting).
+static FAST: AtomicBool = AtomicBool::new(false);
+/// Set to make the poller check now, e.g. right after pressing Connect.
+static POKE: AtomicBool = AtomicBool::new(false);
+
+/// Poll quickly while something is in progress, slowly otherwise.
+pub fn set_fast_polling(on: bool) {
+    FAST.store(on, Ordering::Relaxed);
+}
+
+/// Refresh the service state as soon as possible.
+pub fn poke() {
+    POKE.store(true, Ordering::Relaxed);
+}
+
+/// Background poller: checks every few seconds (cheap: one pipe open), twice
+/// a second while a connection is in progress, and wakes the UI only when
+/// something changed.
 pub fn spawn_poller(shared: Arc<Mutex<ServiceState>>, ctx: eframe::egui::Context) {
     std::thread::Builder::new()
         .name("service-poller".into())
@@ -154,7 +189,14 @@ pub fn spawn_poller(shared: Arc<Mutex<ServiceState>>, ctx: eframe::egui::Context
             if changed {
                 ctx.request_repaint();
             }
-            std::thread::sleep(Duration::from_secs(5));
+            let started = std::time::Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_millis(100));
+                let wait = if FAST.load(Ordering::Relaxed) { Duration::from_millis(500) } else { Duration::from_secs(5) };
+                if POKE.swap(false, Ordering::Relaxed) || started.elapsed() >= wait {
+                    break;
+                }
+            }
         })
         .expect("spawn poller");
 }

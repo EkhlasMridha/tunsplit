@@ -10,7 +10,9 @@ This is a preview. Everything below is either untested or not supported yet. Rea
 ## Sign-in
 
 - Supported: username + password (optionally saved in Windows Credential Manager), and client certificate files.
-- **Not supported yet:** one-time codes / MFA prompts, multi-step server forms, and browser (SAML) sign-in. Profiles set to these methods refuse to connect with a clear message.
+- One-time codes (sign-in method "Password + one-time code"): after the password, the app shows each further question the server asks, such as a FortiToken code, a code sent by email or SMS, or a RADIUS challenge. FortiToken push works by leaving the code empty. **Not yet tested against a real gateway**, and not available for OpenVPN profiles.
+- **Not supported:** browser (SAML) sign-in, and certificates from the Windows certificate store (the service runs as SYSTEM; use a .p12/.pfx file). Profiles set to SAML refuse to connect with a clear message.
+- Fortinet: see [docs/FORTINET_SUPPORT.md](docs/FORTINET_SUPPORT.md) for every FortiClient setting and its status.
 - A saved password that the server rejects is deleted automatically and the next Connect asks again.
 
 ## Routing and DNS
